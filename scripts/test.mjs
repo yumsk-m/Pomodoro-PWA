@@ -7,14 +7,14 @@
  * 検査内容:
  * 1. `npm run build`（Astro ビルド）が成功すること
  * 2. ビルド後の HTML に必要な要素があること
- *    （モードタブ・タイマー初期表示 25:00・開始／リセット・各設定・フォント読み込み）
+ *    （モードタブ・タイマー初期表示 25:00・開始／リセット・各設定・セルフホストフォント）
  * 3. タイマーの純粋ロジック（src/lib/pomodoro.ts）の入出力
  *    （formatTime、モード別秒数 25:00/05:00/15:00、進行率）
  * 4. TypeScript の型チェック（npx typescript tsc --noEmit）
  */
 
 import { spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -70,6 +70,68 @@ function findHtmlFiles(dir, acc = []) {
   }
   return acc;
 }
+
+function findFilesByExt(dir, ext, acc = []) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return acc;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      findFilesByExt(full, ext, acc);
+    } else if (entry.name.endsWith(ext)) {
+      acc.push(full);
+    }
+  }
+  return acc;
+}
+
+function parseFontFaces(css) {
+  const faces = [];
+  const re = /@font-face\s*\{([^}]*)\}/g;
+  let match;
+  while ((match = re.exec(css))) {
+    const body = match[1];
+    const prop = (name) => {
+      const found = body.match(new RegExp(`${name}\\s*:\\s*([^;]+)`));
+      return found ? found[1].trim().replace(/^['"]|['"]$/g, '') : '';
+    };
+    const src = prop('src');
+    const urlMatch = src.match(/url\(([^)]+)\)/);
+    faces.push({
+      family: prop('font-family').replace(/^['"]|['"]$/g, ''),
+      weight: prop('font-weight'),
+      unicodeRange: prop('unicode-range'),
+      url: urlMatch ? urlMatch[1].trim().replace(/^['"]|['"]$/g, '') : '',
+    });
+  }
+  return faces;
+}
+
+function subsetOf(face) {
+  const range = face.unicodeRange.toUpperCase();
+  if (range.includes('U+3041') || range.includes('U+4E00')) return 'japanese';
+  if (range.includes('U+20-7E') || range.includes('U+0000-00FF')) return 'latin';
+  return 'unknown';
+}
+
+function resolveFontUrl(outDir, cssPath, url) {
+  if (!url) return null;
+  if (url.startsWith('/')) return join(outDir, url.slice(1));
+  return join(dirname(cssPath), url);
+}
+
+const EXPECTED_FONT_FACES = [
+  { family: 'Noto Sans JP', weight: '400', subset: 'japanese' },
+  { family: 'Noto Sans JP', weight: '700', subset: 'japanese' },
+  { family: 'Noto Sans JP', weight: '400', subset: 'latin' },
+  { family: 'Noto Sans JP', weight: '700', subset: 'latin' },
+  { family: 'Noto Sans Mono', weight: '400', subset: 'latin' },
+  { family: 'Noto Sans Mono', weight: '700', subset: 'latin' },
+];
 
 // ビルド成果物のディレクトリを解決する。
 // Astro 7 + @astrojs/cloudflare 15（@cloudflare/vite-plugin 経由）では成果物が
@@ -157,9 +219,57 @@ check('音量スライダーの既定値が 0.08 である', () => {
   }
   return match[1];
 });
-check('Noto Sans JP / Noto Sans Mono を読み込んでいる', () => {
-  assertContains(indexHtml, 'Noto+Sans+JP', 'index.html');
-  assertContains(indexHtml, 'Noto+Sans+Mono', 'index.html');
+check('ビルド後の HTML に fonts.googleapis.com と fonts.gstatic.com がない', () => {
+  for (const file of htmlFiles) {
+    const html = readFileSync(file, 'utf8');
+    if (html.includes('fonts.googleapis.com') || html.includes('fonts.gstatic.com')) {
+      throw new Error(`${file.replace(root + '/', '')} に外部フォントのドメインが残っている`);
+    }
+  }
+  return `${htmlFiles.length} HTML`;
+});
+check('期待する @font-face 6 定義があり、各 url が解決できる', () => {
+  const cssFiles = findFilesByExt(outDir, '.css');
+  if (cssFiles.length === 0) {
+    throw new Error('ビルド成果物に CSS がない');
+  }
+  const faces = [];
+  for (const cssPath of cssFiles) {
+    const css = readFileSync(cssPath, 'utf8');
+    for (const face of parseFontFaces(css)) {
+      faces.push({ ...face, cssPath, subset: subsetOf(face) });
+    }
+  }
+  const woff2 = findFilesByExt(outDir, '.woff2');
+  if (woff2.length === 0) {
+    throw new Error('ビルド成果物に woff2 がない');
+  }
+  for (const expected of EXPECTED_FONT_FACES) {
+    const found = faces.find((face) => (
+      face.family === expected.family
+      && face.weight === expected.weight
+      && face.subset === expected.subset
+    ));
+    if (!found) {
+      throw new Error(`${expected.family} ${expected.weight} ${expected.subset} の @font-face がない`);
+    }
+    const resolved = resolveFontUrl(outDir, found.cssPath, found.url);
+    if (!resolved || !existsSync(resolved)) {
+      throw new Error(`${expected.family} ${expected.weight} ${expected.subset} の url が解決できない: ${found.url}`);
+    }
+  }
+  return `${faces.length} faces, ${woff2.length} woff2`;
+});
+check('OFL 文がビルド成果物に含まれ、両方の著作権表示がある', () => {
+  const oflPath = join(outDir, 'fonts', 'OFL.txt');
+  if (!existsSync(oflPath)) {
+    throw new Error('fonts/OFL.txt がビルド成果物にない');
+  }
+  const ofl = readFileSync(oflPath, 'utf8');
+  assertContains(ofl, "Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'", 'OFL.txt');
+  assertContains(ofl, 'Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)', 'OFL.txt');
+  assertContains(ofl, 'SIL OPEN FONT LICENSE Version 1.1', 'OFL.txt');
+  return `${ofl.length} chars`;
 });
 check('進捗の回路線と装飾レイヤーが aria-hidden である', () => {
   assertContains(indexHtml, 'class="progress" aria-hidden="true"', 'index.html');

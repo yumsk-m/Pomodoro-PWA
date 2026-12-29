@@ -18,6 +18,8 @@
   "dependencies": {
     "@astrojs/cloudflare": "^15.0.0",
     "@astrojs/react": "^7.1.10",
+    "@fontsource/noto-sans-jp": "6.0.1",
+    "@fontsource/noto-sans-mono": "6.0.1",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
     "astro": "^7.5.2",

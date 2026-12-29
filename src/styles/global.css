@@ -1,3 +1,10 @@
+@import '@fontsource/noto-sans-jp/japanese-400.css';
+@import '@fontsource/noto-sans-jp/japanese-700.css';
+@import '@fontsource/noto-sans-jp/latin-400.css';
+@import '@fontsource/noto-sans-jp/latin-700.css';
+@import '@fontsource/noto-sans-mono/latin-400.css';
+@import '@fontsource/noto-sans-mono/latin-700.css';
+
 /* White Loop — 夜明けテーマ
  *
  * パレットはホームページの Recipe 068 満月の夜（ダーク）と Recipe 082 冬の風物（ライト）を基調。
@@ -163,7 +170,7 @@ body {
   color: var(--color-signal);
   font-family: var(--font-body);
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 400;
   padding: 8px 0;
   min-height: 44px;
   cursor: pointer;
@@ -208,7 +215,7 @@ body {
 
 .timer-label b {
   color: var(--color-star);
-  font-weight: 500;
+  font-weight: 400;
 }
 
 .time {
@@ -308,7 +315,7 @@ body {
   letter-spacing: 0.12em;
   color: var(--color-signal);
   text-transform: uppercase;
-  font-weight: 500;
+  font-weight: 400;
   margin-bottom: 24px;
 }
 
