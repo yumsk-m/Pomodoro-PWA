@@ -30,6 +30,11 @@
  *   - ページエラーが出ないこと
  *   - 操作前（初回表示とリロード後）にタイマー island のハイドレーション完了を待つこと
  *   - コンポーネント JS を遅延させても、待ちの後にモード切替できること
+ *   - ページ読み込み時に fonts.googleapis.com / fonts.gstatic.com へ要求しないこと
+ *   - document.fonts.load() で Noto Sans JP（各ウェイトで日本語と英数字）と
+ *     Noto Sans Mono（各ウェイトで英数字）が loaded になること。check() は使わない
+ *   - 本文・見出し・タイマー数字の computed style の先頭ファミリとウェイトが期待値であること
+ *   - 配信された woff2 の応答ヘッダーを記録すること
  *
  * 環境 notes（home-server）:
  *   Chromium の共有ライブラリ（libatk 等）が無い場合がある。sudo 不要できるよう、
@@ -200,6 +205,23 @@ async function run() {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await context.newPage();
     page.on('pageerror', (err) => pageErrors.push(err.message));
+    const requestUrls = [];
+    const woff2Responses = [];
+    page.on('request', (req) => {
+      requestUrls.push(req.url());
+    });
+    page.on('response', (res) => {
+      const url = res.url();
+      if (url.includes('.woff2')) {
+        woff2Responses.push({
+          url,
+          status: res.status(),
+          cacheControl: res.headers()['cache-control'] ?? '',
+          contentType: res.headers()['content-type'] ?? '',
+          headers: res.headers(),
+        });
+      }
+    });
 
     console.log('--- ハイドレーション遅延下でも待ちの後に操作できる ---');
     // 先に行う。後からだと component JS がキャッシュされ、遅延が効かないことがある。
@@ -253,6 +275,126 @@ async function run() {
       await page.locator('nav.modes button.mode').first().getAttribute('aria-pressed') === 'true');
     check('設定入力（音量 0.08 既定）がある',
       await page.locator('#volume').inputValue() === '0.08');
+
+    console.log('--- セルフホストフォント ---');
+    await page.evaluate(() => document.fonts.ready);
+    const externalFontRequests = requestUrls.filter((url) => (
+      url.includes('fonts.googleapis.com') || url.includes('fonts.gstatic.com')
+    ));
+    check(
+      'ページ読み込み時に外部フォントへの要求がない',
+      externalFontRequests.length === 0,
+      externalFontRequests.join(' | ') || `${requestUrls.length} requests`,
+    );
+
+    const fontLoadResults = await page.evaluate(async () => {
+      const cases = [
+        { family: 'Noto Sans JP', weight: '400', text: '集中' },
+        { family: 'Noto Sans JP', weight: '400', text: 'WhiteLoop' },
+        { family: 'Noto Sans JP', weight: '700', text: '集中' },
+        { family: 'Noto Sans JP', weight: '700', text: 'WhiteLoop' },
+        { family: 'Noto Sans Mono', weight: '400', text: 'WhiteLoop 25:00' },
+        { family: 'Noto Sans Mono', weight: '700', text: 'WhiteLoop 25:00' },
+      ];
+      const results = [];
+      for (const item of cases) {
+        const faces = await document.fonts.load(`${item.weight} 16px "${item.family}"`, item.text);
+        results.push({
+          ...item,
+          faces: [...faces].map((face) => ({
+            family: face.family,
+            weight: String(face.weight),
+            status: face.status,
+          })),
+        });
+      }
+      return results;
+    });
+    for (const result of fontLoadResults) {
+      const label = `${result.family} ${result.weight} 「${result.text}」`;
+      const ok = result.faces.length > 0
+        && result.faces.every((face) => (
+          face.status === 'loaded'
+          && face.family.replace(/^["']|["']$/g, '') === result.family
+          && face.weight === result.weight
+        ));
+      check(
+        `document.fonts.load() で ${label} が loaded になる`,
+        ok,
+        JSON.stringify(result.faces),
+      );
+    }
+
+    const applied = await page.evaluate(() => {
+      const firstFamily = (value) => value.split(',')[0].trim().replace(/^["']|["']$/g, '');
+      const read = (selector) => {
+        const el = document.querySelector(selector);
+        if (!el) return { family: '', weight: '' };
+        const style = getComputedStyle(el);
+        return { family: firstFamily(style.fontFamily), weight: style.fontWeight };
+      };
+      return {
+        body: read('body'),
+        heading: read('.site-header h1'),
+        time: read('.time'),
+      };
+    });
+    check(
+      '本文 body の先頭ファミリとウェイトが Noto Sans JP 400',
+      applied.body.family === 'Noto Sans JP' && applied.body.weight === '400',
+      JSON.stringify(applied.body),
+    );
+    check(
+      '見出し .site-header h1 の先頭ファミリとウェイトが Noto Sans JP 700',
+      applied.heading.family === 'Noto Sans JP' && applied.heading.weight === '700',
+      JSON.stringify(applied.heading),
+    );
+    check(
+      'タイマー数字 .time の先頭ファミリとウェイトが Noto Sans Mono 700',
+      applied.time.family === 'Noto Sans Mono' && applied.time.weight === '700',
+      JSON.stringify(applied.time),
+    );
+
+    const expectedWoff2 = [
+      'noto-sans-jp-japanese-400-normal',
+      'noto-sans-jp-japanese-700-normal',
+      'noto-sans-jp-latin-400-normal',
+      'noto-sans-jp-latin-700-normal',
+      'noto-sans-mono-latin-400-normal',
+      'noto-sans-mono-latin-700-normal',
+    ];
+    for (const stem of expectedWoff2) {
+      if (!woff2Responses.some((item) => item.url.includes(stem))) {
+        const href = await page.evaluate((name) => {
+          const links = [...document.querySelectorAll('link[rel="stylesheet"]')];
+          return links.map((link) => link.href);
+        }, stem);
+        const cssText = await (await fetch(href[0])).text();
+        const match = cssText.match(new RegExp(`/[^"'\\s)]*${stem}[^"'\\s)]*\\.woff2`));
+        if (match) {
+          const abs = new URL(match[0], BASE).href;
+          const res = await page.request.get(abs);
+          woff2Responses.push({
+            url: abs,
+            status: res.status(),
+            cacheControl: res.headers()['cache-control'] ?? '',
+            contentType: res.headers()['content-type'] ?? '',
+            headers: res.headers(),
+          });
+        }
+      }
+    }
+    console.log('woff2 応答ヘッダー:');
+    for (const item of woff2Responses) {
+      console.log(`  ${item.status} ${item.url}`);
+      console.log(`    Cache-Control: ${item.cacheControl || '(なし)'}`);
+      console.log(`    Content-Type: ${item.contentType || '(なし)'}`);
+    }
+    check(
+      '配信された woff2 の応答ヘッダーを記録した',
+      woff2Responses.length > 0 && woff2Responses.every((item) => item.status === 200),
+      `${woff2Responses.length} responses`,
+    );
 
     console.log('--- モードタブの切り替え ---');
     // クリック直後の読み取りは React の再描画より先になることがあるため、
